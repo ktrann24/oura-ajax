@@ -5,6 +5,98 @@ import * as Schema from "@project-ajax/sdk/schema";
 const worker = new Worker();
 export default worker;
 
+const PACIFIC_TIME_ZONE = "America/Los_Angeles";
+
+function formatTagName(tag: any): string {
+	if (typeof tag?.custom_name === "string" && tag.custom_name.trim()) {
+		return tag.custom_name.trim();
+	}
+
+	if (typeof tag?.tag_type_code === "string" && tag.tag_type_code.trim()) {
+		const code = tag.tag_type_code.trim();
+		if (code === "custom") {
+			return "Custom";
+		}
+		return code
+			.replace(/^tag_generic_/, "")
+			.replace(/_/g, " ")
+			.replace(/\b\w/g, (c: string) => c.toUpperCase());
+	}
+
+	return "Tag";
+}
+
+function formatPacificTime(isoTime: string | null | undefined): string {
+	if (!isoTime) return "";
+	const parsedTime = new Date(isoTime);
+	if (Number.isNaN(parsedTime.getTime())) return "";
+
+	return parsedTime
+		.toLocaleTimeString("en-US", {
+			hour: "numeric",
+			minute: "2-digit",
+			hour12: true,
+			timeZone: PACIFIC_TIME_ZONE,
+		})
+		.toLowerCase()
+		.replace(/\s/g, "");
+}
+
+function getPacificTimeSortValue(isoTime: string | null | undefined): number {
+	if (!isoTime) return Number.POSITIVE_INFINITY;
+	const parsedTime = new Date(isoTime);
+	if (Number.isNaN(parsedTime.getTime())) return Number.POSITIVE_INFINITY;
+
+	const parts = new Intl.DateTimeFormat("en-US", {
+		timeZone: PACIFIC_TIME_ZONE,
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
+	}).formatToParts(parsedTime);
+
+	const hourPart = parts.find((part) => part.type === "hour")?.value;
+	const minutePart = parts.find((part) => part.type === "minute")?.value;
+	const hour = Number(hourPart);
+	const minute = Number(minutePart);
+
+	if (Number.isNaN(hour) || Number.isNaN(minute)) {
+		return Number.POSITIVE_INFINITY;
+	}
+
+	return hour * 60 + minute;
+}
+
+function formatTagDisplay(tag: any): string {
+	const name = formatTagName(tag);
+	const startTime = formatPacificTime(tag?.start_time);
+	const endTime = formatPacificTime(tag?.end_time);
+
+	let timePart = "";
+	if (startTime && endTime) {
+		timePart = `${startTime}-${endTime} PST`;
+	} else if (startTime) {
+		timePart = `${startTime} PST`;
+	}
+
+	if (!timePart) {
+		return name;
+	}
+
+	return `${name}: ${timePart}`;
+}
+
+function formatEntryDate(isoDate: string): string {
+	const [year, month, day] = isoDate.split("-");
+	if (!year || !month || !day) return isoDate;
+
+	const shortYear = year.slice(-2);
+	const monthNumber = Number(month);
+	const dayNumber = Number(day);
+	if (Number.isNaN(monthNumber) || Number.isNaN(dayNumber)) return isoDate;
+
+	return `${monthNumber}/${dayNumber}/${shortYear}`;
+}
+
 const projectId = "project-123";
 const projectName = "Project 1";
 
@@ -273,6 +365,12 @@ worker.sync("ouraDailySync", {
 			"Resting Heart Rate": Schema.number(),
 			"Bedtime": Schema.richText(),
 			"Wake Time": Schema.richText(),
+			"Deep Sleep (Hours)": Schema.number(),
+			"REM Sleep (Hours)": Schema.number(),
+			"Sleep Efficiency": Schema.number(),
+			"HRV": Schema.number(),
+			"Steps": Schema.number(),
+			"Tags": Schema.richText(),
 			"Ring Worn": Schema.checkbox(),
 		},
 	},
@@ -284,8 +382,8 @@ worker.sync("ouraDailySync", {
 
 		// Batch processing: fetch 5 days at a time
 		const batchSize = 5;
-		// Start from 1 day ago (yesterday) and work backward to cover last 30 days
-		const currentOffset = state?.currentDayOffset ?? 1;
+		// Start from today (offset 0) and work backward to cover last 30 days
+		const currentOffset = state?.currentDayOffset ?? 0;
 
 		if (currentOffset > 30) {
 			// All days processed (1-30 days ago)
@@ -297,14 +395,22 @@ worker.sync("ouraDailySync", {
 
 		// Process days in this batch (from recent to older)
 		for (let dayOffset = currentOffset; dayOffset <= endOffset; dayOffset++) {
+			// Use Pacific time for date calculation to avoid UTC offset issues.
+			// toISOString() returns UTC, which can be a day ahead when running in the evening PT.
 			const targetDate = new Date();
 			targetDate.setDate(targetDate.getDate() - dayOffset);
-			const dateStr = targetDate.toISOString().split("T")[0];
+			const dateStr = targetDate.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+
+			const nextDay = new Date(targetDate);
+			nextDay.setDate(nextDay.getDate() + 1);
+			const nextDayStr = nextDay.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+
 
 			// Fetch daily sleep data (for sleep score)
+			// end_date is non-inclusive in the Oura API, so use nextDayStr to include dateStr
 			const dailySleepUrl = new URL("https://api.ouraring.com/v2/usercollection/daily_sleep");
 			dailySleepUrl.searchParams.set("start_date", dateStr);
-			dailySleepUrl.searchParams.set("end_date", dateStr);
+			dailySleepUrl.searchParams.set("end_date", nextDayStr);
 
 			const dailySleepResponse = await fetch(dailySleepUrl.toString(), {
 				headers: { Authorization: `Bearer ${token}` },
@@ -313,15 +419,18 @@ worker.sync("ouraDailySync", {
 				? await dailySleepResponse.json()
 				: { data: [] };
 
-			// Fetch sleep sessions (for total sleep duration)
-			// Query the previous day as well since sleep sessions span across days
-			const previousDay = new Date(targetDate);
-			previousDay.setDate(previousDay.getDate() - 1);
-			const previousDayStr = previousDay.toISOString().split("T")[0];
+			// Fetch sleep sessions (for total sleep duration and bedtime)
+			// We need two days of sessions:
+			// - day === dateStr: for wake time, sleep duration, heart rate
+			// - day === nextDayStr: for bedtime (bedtime_start of next session)
+			// end_date is non-inclusive, so add one more day to include nextDayStr
+			const sleepQueryEndDay = new Date(nextDay);
+			sleepQueryEndDay.setDate(sleepQueryEndDay.getDate() + 1);
+			const sleepQueryEndStr = sleepQueryEndDay.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
 
 			const sleepSessionsUrl = new URL("https://api.ouraring.com/v2/usercollection/sleep");
-			sleepSessionsUrl.searchParams.set("start_date", previousDayStr);
-			sleepSessionsUrl.searchParams.set("end_date", dateStr);
+			sleepSessionsUrl.searchParams.set("start_date", dateStr);
+			sleepSessionsUrl.searchParams.set("end_date", sleepQueryEndStr);
 
 			const sleepSessionsResponse = await fetch(sleepSessionsUrl.toString(), {
 				headers: { Authorization: `Bearer ${token}` },
@@ -331,9 +440,10 @@ worker.sync("ouraDailySync", {
 				: { data: [] };
 
 			// Fetch readiness data
+			// end_date is non-inclusive in the Oura API, so use nextDayStr to include dateStr
 			const readinessUrl = new URL("https://api.ouraring.com/v2/usercollection/daily_readiness");
 			readinessUrl.searchParams.set("start_date", dateStr);
-			readinessUrl.searchParams.set("end_date", dateStr);
+			readinessUrl.searchParams.set("end_date", nextDayStr);
 
 			const readinessResponse = await fetch(readinessUrl.toString(), {
 				headers: { Authorization: `Bearer ${token}` },
@@ -344,7 +454,7 @@ worker.sync("ouraDailySync", {
 			// Note: The Oura API end_date is NOT inclusive, so we need to query the next day
 			const activityEndDate = new Date(targetDate);
 			activityEndDate.setDate(activityEndDate.getDate() + 1);
-			const activityEndDateStr = activityEndDate.toISOString().split("T")[0];
+			const activityEndDateStr = activityEndDate.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
 
 			const activityUrl = new URL("https://api.ouraring.com/v2/usercollection/daily_activity");
 			activityUrl.searchParams.set("start_date", dateStr);
@@ -355,6 +465,26 @@ worker.sync("ouraDailySync", {
 			});
 			const activityData = activityResponse.ok ? await activityResponse.json() : { data: [] };
 
+			// Fetch tags for this day
+			const tagsUrl = new URL("https://api.ouraring.com/v2/usercollection/enhanced_tag");
+			tagsUrl.searchParams.set("start_date", dateStr);
+			tagsUrl.searchParams.set("end_date", nextDayStr);
+
+			const tagsResponse = await fetch(tagsUrl.toString(), {
+				headers: { Authorization: `Bearer ${token}` },
+			});
+			const tagsData = tagsResponse.ok ? await tagsResponse.json() : { data: [] };
+
+			// Format tags to readable strings (for example "THC: 7:00pm PST" or "Jacuzzi: 6:00pm-6:55pm PST")
+			const tagsList = (tagsData.data || [])
+				.sort((a: any, b: any) => {
+					const aTime = getPacificTimeSortValue(a?.start_time);
+					const bTime = getPacificTimeSortValue(b?.start_time);
+					return aTime - bTime;
+				})
+				.map((tag: any) => formatTagDisplay(tag))
+				.filter(Boolean);
+			const tagsFormatted = tagsList.length > 0 ? tagsList.join("\n") : "";
 
 			// Combine data for this date
 			const dailySleep = dailySleepData.data[0];
@@ -368,23 +498,15 @@ worker.sync("ouraDailySync", {
 			let bedtime: string | null = null;
 			let wakeTime: string | null = null;
 			let totalSleepFormatted = "";
+			let deepSleepHours = 0;
+			let remSleepHours = 0;
+			let sleepEfficiency = 0;
+			let hrv = 0;
 
 			// Find the sleep session that corresponds to this day
-			// The sleep session's day should match the dateStr
 			const relevantSession = sleepSessionsData.data.find((session: any) => session.day === dateStr);
 
 			if (relevantSession) {
-				// Get bedtime start and end times
-				if (relevantSession.bedtime_start) {
-					const bedtimeDate = new Date(relevantSession.bedtime_start);
-					bedtime = bedtimeDate.toLocaleTimeString("en-US", {
-						hour: "numeric",
-						minute: "2-digit",
-						hour12: true,
-						timeZone: "America/Los_Angeles"
-					});
-				}
-
 				if (relevantSession.bedtime_end) {
 					const wakeTimeDate = new Date(relevantSession.bedtime_end);
 					wakeTime = wakeTimeDate.toLocaleTimeString("en-US", {
@@ -403,6 +525,20 @@ worker.sync("ouraDailySync", {
 				// Get lowest heart rate
 				if (relevantSession.lowest_heart_rate != null) {
 					lowestHeartRate = relevantSession.lowest_heart_rate;
+				}
+
+				// Get sleep stages, efficiency, and HRV
+				if (relevantSession.deep_sleep_duration != null) {
+					deepSleepHours = Math.round((relevantSession.deep_sleep_duration / 3600) * 10) / 10;
+				}
+				if (relevantSession.rem_sleep_duration != null) {
+					remSleepHours = Math.round((relevantSession.rem_sleep_duration / 3600) * 10) / 10;
+				}
+				if (relevantSession.efficiency != null) {
+					sleepEfficiency = relevantSession.efficiency;
+				}
+				if (relevantSession.average_hrv != null) {
+					hrv = relevantSession.average_hrv;
 				}
 			} else {
 				// Fallback: use the longest session if we can't find one matching the day
@@ -423,16 +559,6 @@ worker.sync("ouraDailySync", {
 				}
 
 				if (longestSession) {
-					if (longestSession.bedtime_start) {
-						const bedtimeDate = new Date(longestSession.bedtime_start);
-						bedtime = bedtimeDate.toLocaleTimeString("en-US", {
-							hour: "numeric",
-							minute: "2-digit",
-							hour12: true,
-							timeZone: "America/Los_Angeles"
-						});
-					}
-
 					if (longestSession.bedtime_end) {
 						const wakeTimeDate = new Date(longestSession.bedtime_end);
 						wakeTime = wakeTimeDate.toLocaleTimeString("en-US", {
@@ -446,7 +572,34 @@ worker.sync("ouraDailySync", {
 					if (longestSession.total_sleep_duration != null) {
 						totalSleepSeconds = longestSession.total_sleep_duration;
 					}
+					if (longestSession.deep_sleep_duration != null) {
+						deepSleepHours = Math.round((longestSession.deep_sleep_duration / 3600) * 10) / 10;
+					}
+					if (longestSession.rem_sleep_duration != null) {
+						remSleepHours = Math.round((longestSession.rem_sleep_duration / 3600) * 10) / 10;
+					}
+					if (longestSession.efficiency != null) {
+						sleepEfficiency = longestSession.efficiency;
+					}
+					if (longestSession.average_hrv != null) {
+						hrv = longestSession.average_hrv;
+					}
 				}
+			}
+
+			// Bedtime comes from the NEXT day's session (day === nextDayStr),
+			// because that session's bedtime_start is when you went to bed tonight.
+			const nextSession = sleepSessionsData.data.find(
+				(session: any) => session.day === nextDayStr && session.type === "long_sleep"
+			);
+			if (nextSession?.bedtime_start) {
+				const bedtimeDate = new Date(nextSession.bedtime_start);
+				bedtime = bedtimeDate.toLocaleTimeString("en-US", {
+					hour: "numeric",
+					minute: "2-digit",
+					hour12: true,
+					timeZone: PACIFIC_TIME_ZONE
+				});
 			}
 
 			// Format total sleep as "X hrs Y min"
@@ -469,7 +622,7 @@ worker.sync("ouraDailySync", {
 				key: dateStr,
 				icon: Builder.notionIcon("calendar", "blue"),
 				properties: {
-					Entry: Builder.title(dateStr),
+					Entry: Builder.title(formatEntryDate(dateStr)),
 					Date: Builder.date(dateStr),
 					"Sleep Score": dailySleep?.score != null ? Builder.number(dailySleep.score) : Builder.number(0),
 					"Readiness Score": readiness?.score != null ? Builder.number(readiness.score) : Builder.number(0),
@@ -479,6 +632,12 @@ worker.sync("ouraDailySync", {
 					"Resting Heart Rate": lowestHeartRate != null ? Builder.number(lowestHeartRate) : Builder.number(0),
 					"Bedtime": bedtime ? Builder.richText(bedtime) : Builder.richText(""),
 					"Wake Time": wakeTime ? Builder.richText(wakeTime) : Builder.richText(""),
+					"Deep Sleep (Hours)": Builder.number(deepSleepHours),
+					"REM Sleep (Hours)": Builder.number(remSleepHours),
+					"Sleep Efficiency": Builder.number(sleepEfficiency),
+					"HRV": Builder.number(hrv),
+					"Steps": Builder.number(activity?.steps ?? 0),
+					"Tags": Builder.richText(tagsFormatted),
 					"Ring Worn": Builder.checkbox(ringWorn),
 				},
 			});
@@ -494,5 +653,3 @@ worker.sync("ouraDailySync", {
 		};
 	},
 });
-
-
