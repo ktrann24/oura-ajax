@@ -5,98 +5,6 @@ import * as Schema from "@project-ajax/sdk/schema";
 const worker = new Worker();
 export default worker;
 
-const PACIFIC_TIME_ZONE = "America/Los_Angeles";
-
-function formatTagName(tag: any): string {
-	if (typeof tag?.custom_name === "string" && tag.custom_name.trim()) {
-		return tag.custom_name.trim();
-	}
-
-	if (typeof tag?.tag_type_code === "string" && tag.tag_type_code.trim()) {
-		const code = tag.tag_type_code.trim();
-		if (code === "custom") {
-			return "Custom";
-		}
-		return code
-			.replace(/^tag_generic_/, "")
-			.replace(/_/g, " ")
-			.replace(/\b\w/g, (c: string) => c.toUpperCase());
-	}
-
-	return "Tag";
-}
-
-function formatPacificTime(isoTime: string | null | undefined): string {
-	if (!isoTime) return "";
-	const parsedTime = new Date(isoTime);
-	if (Number.isNaN(parsedTime.getTime())) return "";
-
-	return parsedTime
-		.toLocaleTimeString("en-US", {
-			hour: "numeric",
-			minute: "2-digit",
-			hour12: true,
-			timeZone: PACIFIC_TIME_ZONE,
-		})
-		.toLowerCase()
-		.replace(/\s/g, "");
-}
-
-function getPacificTimeSortValue(isoTime: string | null | undefined): number {
-	if (!isoTime) return Number.POSITIVE_INFINITY;
-	const parsedTime = new Date(isoTime);
-	if (Number.isNaN(parsedTime.getTime())) return Number.POSITIVE_INFINITY;
-
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone: PACIFIC_TIME_ZONE,
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	}).formatToParts(parsedTime);
-
-	const hourPart = parts.find((part) => part.type === "hour")?.value;
-	const minutePart = parts.find((part) => part.type === "minute")?.value;
-	const hour = Number(hourPart);
-	const minute = Number(minutePart);
-
-	if (Number.isNaN(hour) || Number.isNaN(minute)) {
-		return Number.POSITIVE_INFINITY;
-	}
-
-	return hour * 60 + minute;
-}
-
-function formatTagDisplay(tag: any): string {
-	const name = formatTagName(tag);
-	const startTime = formatPacificTime(tag?.start_time);
-	const endTime = formatPacificTime(tag?.end_time);
-
-	let timePart = "";
-	if (startTime && endTime) {
-		timePart = `${startTime}-${endTime} PST`;
-	} else if (startTime) {
-		timePart = `${startTime} PST`;
-	}
-
-	if (!timePart) {
-		return name;
-	}
-
-	return `${name}: ${timePart}`;
-}
-
-function formatEntryDate(isoDate: string): string {
-	const [year, month, day] = isoDate.split("-");
-	if (!year || !month || !day) return isoDate;
-
-	const shortYear = year.slice(-2);
-	const monthNumber = Number(month);
-	const dayNumber = Number(day);
-	if (Number.isNaN(monthNumber) || Number.isNaN(dayNumber)) return isoDate;
-
-	return `${monthNumber}/${dayNumber}/${shortYear}`;
-}
-
 const projectId = "project-123";
 const projectName = "Project 1";
 
@@ -386,7 +294,7 @@ worker.sync("ouraDailySync", {
 		const currentOffset = state?.currentDayOffset ?? 0;
 
 		if (currentOffset > 30) {
-			// All days processed (1-30 days ago)
+			// All days processed (0-30 days ago)
 			return { changes: [], hasMore: false };
 		}
 
@@ -399,11 +307,11 @@ worker.sync("ouraDailySync", {
 			// toISOString() returns UTC, which can be a day ahead when running in the evening PT.
 			const targetDate = new Date();
 			targetDate.setDate(targetDate.getDate() - dayOffset);
-			const dateStr = targetDate.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+			const dateStr = targetDate.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
 
 			const nextDay = new Date(targetDate);
 			nextDay.setDate(nextDay.getDate() + 1);
-			const nextDayStr = nextDay.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+			const nextDayStr = nextDay.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
 
 
 			// Fetch daily sleep data (for sleep score)
@@ -426,7 +334,7 @@ worker.sync("ouraDailySync", {
 			// end_date is non-inclusive, so add one more day to include nextDayStr
 			const sleepQueryEndDay = new Date(nextDay);
 			sleepQueryEndDay.setDate(sleepQueryEndDay.getDate() + 1);
-			const sleepQueryEndStr = sleepQueryEndDay.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+			const sleepQueryEndStr = sleepQueryEndDay.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
 
 			const sleepSessionsUrl = new URL("https://api.ouraring.com/v2/usercollection/sleep");
 			sleepSessionsUrl.searchParams.set("start_date", dateStr);
@@ -454,7 +362,7 @@ worker.sync("ouraDailySync", {
 			// Note: The Oura API end_date is NOT inclusive, so we need to query the next day
 			const activityEndDate = new Date(targetDate);
 			activityEndDate.setDate(activityEndDate.getDate() + 1);
-			const activityEndDateStr = activityEndDate.toLocaleDateString("en-CA", { timeZone: PACIFIC_TIME_ZONE });
+			const activityEndDateStr = activityEndDate.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
 
 			const activityUrl = new URL("https://api.ouraring.com/v2/usercollection/daily_activity");
 			activityUrl.searchParams.set("start_date", dateStr);
@@ -475,16 +383,37 @@ worker.sync("ouraDailySync", {
 			});
 			const tagsData = tagsResponse.ok ? await tagsResponse.json() : { data: [] };
 
-			// Format tags to readable strings (for example "THC: 7:00pm PST" or "Jacuzzi: 6:00pm-6:55pm PST")
-			const tagsList = (tagsData.data || [])
-				.sort((a: any, b: any) => {
-					const aTime = getPacificTimeSortValue(a?.start_time);
-					const bTime = getPacificTimeSortValue(b?.start_time);
-					return aTime - bTime;
-				})
-				.map((tag: any) => formatTagDisplay(tag))
-				.filter(Boolean);
-			const tagsFormatted = tagsList.length > 0 ? tagsList.join("\n") : "";
+			// Format tags: custom tags use custom_name, built-in tags use tag_type_code
+			const tagsList = (tagsData.data || []).map((tag: any) => {
+				let name = "";
+				if (tag.tag_type_code === "custom" && tag.custom_name) {
+					// Custom tags: use the user-defined name directly
+					name = tag.custom_name;
+				} else if (tag.tag_type_code) {
+					// Built-in Oura tags: clean up the code to a readable name
+					name = tag.tag_type_code
+						.replace(/^tag_generic_/, "")
+						.replace(/_/g, " ")
+						.replace(/\b\w/g, (c: string) => c.toUpperCase());
+				}
+				if (!name) return "";
+				// Include time of tag for context
+				let timeStr = "";
+				if (tag.start_time) {
+					const tagTime = new Date(tag.start_time);
+					timeStr = tagTime.toLocaleTimeString("en-US", {
+						hour: "numeric",
+						minute: "2-digit",
+						hour12: true,
+						timeZone: "America/Los_Angeles"
+					});
+				}
+				const parts = [name];
+				if (tag.comment) parts.push(tag.comment);
+				if (timeStr) parts.push(timeStr);
+				return parts.length > 1 ? `${parts[0]} (${parts.slice(1).join(", ")})` : parts[0];
+			}).filter(Boolean);
+			const tagsFormatted = tagsList.length > 0 ? tagsList.join(", ") : "";
 
 			// Combine data for this date
 			const dailySleep = dailySleepData.data[0];
@@ -598,7 +527,7 @@ worker.sync("ouraDailySync", {
 					hour: "numeric",
 					minute: "2-digit",
 					hour12: true,
-					timeZone: PACIFIC_TIME_ZONE
+					timeZone: "America/Los_Angeles"
 				});
 			}
 
@@ -617,12 +546,16 @@ worker.sync("ouraDailySync", {
 			// Calculate total sleep in hours (decimal) for charts
 			const totalSleepHours = totalSleepSeconds > 0 ? Math.round((totalSleepSeconds / 3600) * 10) / 10 : 0;
 
+			// Format entry as M/D/YY (e.g., "2/15/26")
+			const [yr, mo, dy] = dateStr.split("-");
+			const entryLabel = `${Number(mo)}/${Number(dy)}/${yr.slice(-2)}`;
+
 			changes.push({
 				type: "upsert" as const,
-				key: dateStr,
+				key: entryLabel,
 				icon: Builder.notionIcon("calendar", "blue"),
 				properties: {
-					Entry: Builder.title(formatEntryDate(dateStr)),
+					Entry: Builder.title(entryLabel),
 					Date: Builder.date(dateStr),
 					"Sleep Score": dailySleep?.score != null ? Builder.number(dailySleep.score) : Builder.number(0),
 					"Readiness Score": readiness?.score != null ? Builder.number(readiness.score) : Builder.number(0),
