@@ -432,8 +432,10 @@ worker.sync("ouraDailySync", {
 			let sleepEfficiency = 0;
 			let hrv = 0;
 
-			// Find the sleep session that corresponds to this day
-			const relevantSession = sleepSessionsData.data.find((session: any) => session.day === dateStr);
+			// Find the main (long) sleep session for this day, falling back to any session
+			const relevantSession =
+				sleepSessionsData.data.find((session: any) => session.day === dateStr && session.type === "long_sleep") ??
+				sleepSessionsData.data.find((session: any) => session.day === dateStr);
 
 			if (relevantSession) {
 				if (relevantSession.bedtime_end) {

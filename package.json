@@ -20,7 +20,7 @@
 		"typescript": "^5.8.0"
 	},
 	"dependencies": {
-		"@project-ajax/cli": "^0.0.26",
+		"@project-ajax/cli": "0.0.26",
 		"@project-ajax/sdk": "^0.0.77"
 	}
 }
