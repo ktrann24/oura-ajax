@@ -8,6 +8,7 @@ dist/
 .env
 .env.*
 workers.json
+.claude/settings.local.json
 
 # OS files
 .DS_Store

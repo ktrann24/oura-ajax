@@ -1,5 +1,5 @@
 // One-time script to backfill 31 days of Oura data
-// Run with: npx tsx backfill.ts
+// Run with: npx tsx --env-file=.env backfill.ts
 
 async function backfill() {
 	const token = process.env.OURA_ACCESS_TOKEN;
