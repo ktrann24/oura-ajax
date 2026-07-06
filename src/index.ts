@@ -284,7 +284,7 @@ worker.sync("ouraDailySync", {
 		return {
 			changes,
 			hasMore: nextOffset <= 30,
-			nextState: { currentDayOffset: nextOffset },
+			nextState: nextOffset <= 30 ? { currentDayOffset: nextOffset } : undefined,
 		};
 	},
 });
